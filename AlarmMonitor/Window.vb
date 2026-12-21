@@ -163,10 +163,25 @@ Public Class Window
                     alarm_type = ""
                 End Try
                 Try
-                    Dim m As Match = Regex.Match(msg.Substring(end_pos, msg.Length - end_pos), "[\n][^\n]*", RegexOptions.None)
-                    prev_endpos = end_pos
-                    end_pos = m.Index + m.Length + prev_endpos
-                    alarm_unit = m.Value
+                    If alarm_type.Contains("Offline") Then
+                        'Match Offline Type
+                        Dim m As Match = Regex.Match(msg.Substring(end_pos, msg.Length - end_pos), "[\n][^\n]*", RegexOptions.None)
+                        prev_endpos = end_pos
+                        end_pos = m.Index + m.Length + prev_endpos
+                        alarm_unit = m.Value
+                        'Match Address
+                        Dim m2 As Match = Regex.Match(msg.Substring(end_pos, msg.Length - end_pos), "[\n][^\n]*", RegexOptions.None)
+                        prev_endpos = end_pos
+                        end_pos = m2.Index + m2.Length + prev_endpos
+                        alarm_unit = alarm_unit & FormatAddress(m2.Value)
+                        ' Remove all CR and LF characters from the combined offline alarm unit string
+                        alarm_unit = Regex.Replace(alarm_unit, "[\r\n]+", "").Trim()
+                    Else
+                        Dim m As Match = Regex.Match(msg.Substring(end_pos, msg.Length - end_pos), "[\n][^\n]*", RegexOptions.None)
+                        prev_endpos = end_pos
+                        end_pos = m.Index + m.Length + prev_endpos
+                        alarm_unit = m.Value
+                    End If
                 Catch ex As Exception
                     alarm_unit = ""
                 End Try
@@ -220,6 +235,19 @@ Public Class Window
 
         End If
     End Sub
+
+    Function FormatAddress(ByVal m2 As String) As String 'Used for cleaning up address line in offline errors.
+        If String.IsNullOrWhiteSpace(m2) Then
+            Return String.Empty
+        End If
+
+        ' Strip the leading newline/carriage-return characters before matching the label
+        Dim normalized As String = Regex.Replace(m2, "^[\r\n\s]+", "")
+        Dim cleaned As String = Regex.Replace(normalized, "^Addr:\s*", "", RegexOptions.IgnoreCase)
+
+        ' Remove trailing periods from the address value
+        Return cleaned.TrimEnd("."c)
+    End Function
 
     Private Sub dbInsert(ByVal store As String, ByVal rack_name As String, ByVal alarm_type As String, ByVal alarm_unit As String, ByVal alarm_time_string As String, ByVal alarm_value As String, ByVal alarm_cleared As Boolean)
         If alarm_unit.Contains("'") Then
