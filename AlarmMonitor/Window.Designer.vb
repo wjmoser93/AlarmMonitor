@@ -44,6 +44,7 @@ Partial Class Window
         Me.lstTestAlarms = New System.Windows.Forms.ListView()
         Me.TestStore = CType(New System.Windows.Forms.ColumnHeader(), System.Windows.Forms.ColumnHeader)
         Me.TestTime = CType(New System.Windows.Forms.ColumnHeader(), System.Windows.Forms.ColumnHeader)
+        Me.ClockDrift = CType(New System.Windows.Forms.ColumnHeader(), System.Windows.Forms.ColumnHeader)
         Me.StatusStrip1.SuspendLayout()
         Me.SuspendLayout()
         '
@@ -138,7 +139,7 @@ Partial Class Window
         Me.lstErrors.HideSelection = False
         Me.lstErrors.Location = New System.Drawing.Point(12, 227)
         Me.lstErrors.Name = "lstErrors"
-        Me.lstErrors.Size = New System.Drawing.Size(499, 169)
+        Me.lstErrors.Size = New System.Drawing.Size(476, 169)
         Me.lstErrors.TabIndex = 3
         Me.lstErrors.UseCompatibleStateImageBehavior = False
         Me.lstErrors.View = System.Windows.Forms.View.Details
@@ -153,12 +154,12 @@ Partial Class Window
         '
         'lstTestAlarms
         '
-        Me.lstTestAlarms.Columns.AddRange(New System.Windows.Forms.ColumnHeader() {Me.TestStore, Me.TestTime})
+        Me.lstTestAlarms.Columns.AddRange(New System.Windows.Forms.ColumnHeader() {Me.TestStore, Me.TestTime, Me.ClockDrift})
         Me.lstTestAlarms.HeaderStyle = System.Windows.Forms.ColumnHeaderStyle.Nonclickable
         Me.lstTestAlarms.HideSelection = False
-        Me.lstTestAlarms.Location = New System.Drawing.Point(517, 227)
+        Me.lstTestAlarms.Location = New System.Drawing.Point(494, 227)
         Me.lstTestAlarms.Name = "lstTestAlarms"
-        Me.lstTestAlarms.Size = New System.Drawing.Size(271, 169)
+        Me.lstTestAlarms.Size = New System.Drawing.Size(294, 169)
         Me.lstTestAlarms.TabIndex = 4
         Me.lstTestAlarms.UseCompatibleStateImageBehavior = False
         Me.lstTestAlarms.View = System.Windows.Forms.View.Details
@@ -171,6 +172,10 @@ Partial Class Window
         '
         Me.TestTime.Text = "Last Test Alarm"
         Me.TestTime.Width = 88
+        '
+        'ClockDrift
+        '
+        Me.ClockDrift.Text = "Clock Drift"
         '
         'Window
         '
@@ -215,4 +220,5 @@ Partial Class Window
     Friend WithEvents lstTestAlarms As ListView
     Friend WithEvents TestStore As ColumnHeader
     Friend WithEvents TestTime As ColumnHeader
+    Friend WithEvents ClockDrift As ColumnHeader
 End Class

@@ -1,6 +1,7 @@
 ﻿Imports MySql.Data.MySqlClient
 Imports OpenPop.Mime
 Imports OpenPop.Pop3
+Imports System.Globalization
 Imports System.Text
 Imports System.Text.RegularExpressions
 Imports AlarmMonitorLib
@@ -12,9 +13,11 @@ Public Class Window
     Public error_state As Boolean
     Public testMode, useSSL As Boolean
     Public emailHost, emailPort, emailUser, emailPass As String
+    Public clockDriftThresholdMinutes As Double = 5.0
     Private isProcessing As Boolean = False
+
     Private Function dbConnect()
-        'Connect to database
+        ' Connect to the MySQL database using settings from AlarmMonitor.ini
         MysqlConn = New MySqlConnection()
         MysqlConn.ConnectionString = "server=" & ini.GetKeyValue("DatabaseSettings", "DBHost") & ";user id=" & ini.GetKeyValue("DatabaseSettings", "DBUser") & ";password=" & ini.GetKeyValue("DatabaseSettings", "DBPass") & ";database=" & ini.GetKeyValue("DatabaseSettings", "DBName")
         lblDBStatus.Text = "Connecting..."
@@ -22,7 +25,6 @@ Public Class Window
             MysqlConn.Open()
             lblDBStatus.Text = "Connected"
         Catch ex As MySqlException
-            'MessageBox.Show("Cannot connect to database: " & ex.Message)
             WriteToEventLog(ex.Message)
             lblDBStatus.Text = "Unable to Connect"
         End Try
@@ -30,7 +32,7 @@ Public Class Window
     End Function
 
     Private Function dbClose()
-        'Disconnect from the database
+        ' Close and dispose of the MySQL database connection
         lblDBStatus.Text = "Disconnecting..."
         Try
             If MysqlConn IsNot Nothing Then
@@ -47,6 +49,7 @@ Public Class Window
     End Function
 
     Private Sub logError(ByVal errorMessage As String)
+        ' Append a timestamped entry to the errors ListView and resize columns
         Dim itemcol(2) As String
         itemcol(0) = DateTime.Now.ToString
         itemcol(1) = errorMessage
@@ -58,7 +61,7 @@ Public Class Window
     End Sub
 
     Public Function WriteToEventLog(ByVal Entry As String)
-        'Write to system event log
+        ' Record an error in the UI log and Windows Application event log
         Dim appName As String = "Alarm Monitor"
         Dim eventType As EventLogEntryType = EventLogEntryType.Error
         Dim logName = "Application"
@@ -80,27 +83,30 @@ Public Class Window
     End Function
 
     Private Sub Window_Load(sender As Object, e As EventArgs) Handles Me.Load
+        ' Initialize configuration, database connection, and first processing cycle
         error_state = False
         Dim appPath As String = Application.StartupPath()
 
-        'Load settings ini
         ini.Load(appPath & "\AlarmMonitor.ini")
 
-        'Check for Test Mode (Runs program without checking for emails)
         If ini.GetKeyValue("ProgramSettings", "Mode") = 0 Then
             testMode = True
         Else
             testMode = False
         End If
 
-        'Load Email Settings
+        Dim driftSetting As String = ini.GetKeyValue("ProgramSettings", "ClockDriftThresholdMinutes")
+        Dim parsedDrift As Double
+        If Double.TryParse(driftSetting, NumberStyles.Any, CultureInfo.InvariantCulture, parsedDrift) AndAlso parsedDrift >= 0 Then
+            clockDriftThresholdMinutes = parsedDrift
+        End If
+
         emailHost = ini.GetKeyValue("EmailSettings", "host")
         emailPort = ini.GetKeyValue("EmailSettings", "port")
         emailUser = ini.GetKeyValue("EmailSettings", "username")
         emailPass = ini.GetKeyValue("EmailSettings", "password")
         useSSL = Boolean.Parse(ini.GetKeyValue("EmailSettings", "ssl"))
 
-        'Connect to the database
         dbConnect()
 
         timerAction()
@@ -114,9 +120,93 @@ Public Class Window
         timerAction()
     End Sub
 
+    Private Function getReferenceEmailTime(ByVal pmessage As Message) As DateTime
+        ' Prefer ARC-Seal or Received transit timestamps over the message Date header to reduce clock skew
+        Try
+            If pmessage IsNot Nothing AndAlso pmessage.Headers IsNot Nothing AndAlso pmessage.Headers.UnknownHeaders IsNot Nothing Then
+                Dim arcValues As String() = pmessage.Headers.UnknownHeaders.GetValues("ARC-Seal")
+                If arcValues IsNot Nothing AndAlso arcValues.Length > 0 Then
+                    Dim tMatch As Match = Regex.Match(arcValues(arcValues.Length - 1), "\bt=(\d{10,})\b")
+                    If tMatch.Success Then
+                        Dim unixSeconds As Long
+                        If Long.TryParse(tMatch.Groups(1).Value, unixSeconds) Then
+                            Return DateTimeOffset.FromUnixTimeSeconds(unixSeconds).LocalDateTime
+                        End If
+                    End If
+                End If
+
+                Dim receivedValues As String() = pmessage.Headers.UnknownHeaders.GetValues("Received")
+                If receivedValues IsNot Nothing AndAlso receivedValues.Length > 0 Then
+                    Dim lastReceived As String = receivedValues(receivedValues.Length - 1)
+                    Dim semiIdx As Integer = lastReceived.LastIndexOf(";"c)
+                    Dim datePart As String = If(semiIdx >= 0, lastReceived.Substring(semiIdx + 1).Trim(), lastReceived.Trim())
+                    Dim parsedReceived As DateTimeOffset
+                    If DateTimeOffset.TryParse(datePart, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, parsedReceived) Then
+                        Return parsedReceived.LocalDateTime
+                    End If
+                End If
+            End If
+        Catch
+        End Try
+
+        Try
+            If pmessage IsNot Nothing AndAlso pmessage.Headers IsNot Nothing Then
+                Dim parsedSent As DateTimeOffset
+                If DateTimeOffset.TryParse(pmessage.Headers.Date, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, parsedSent) Then
+                    Return parsedSent.LocalDateTime
+                End If
+                If pmessage.Headers.DateSent <> DateTime.MinValue Then
+                    Return pmessage.Headers.DateSent.ToLocalTime()
+                End If
+            End If
+        Catch
+        End Try
+
+        Return DateTime.Now
+    End Function
+
+    Private Sub checkClockDrift(ByVal store As String, ByVal alarmTime As DateTime, ByVal referenceTime As DateTime)
+        ' Compute controller-minus-email drift in minutes and upsert the latest row for the store
+        Dim driftMinutes As Double = (alarmTime - referenceTime).TotalMinutes
+
+        Try
+            If MysqlConn IsNot Nothing AndAlso MysqlConn.State = ConnectionState.Open Then
+                Using cmd As New MySqlCommand(
+                    "INSERT INTO `controller_clock_drift` (`store`, `controller_time`, `email_time`, `drift_minutes`, `updated_at`) " &
+                    "VALUES (@store, @ctrlTime, @emailTime, @drift, @updated) " &
+                    "ON DUPLICATE KEY UPDATE `controller_time` = VALUES(`controller_time`), `email_time` = VALUES(`email_time`), `drift_minutes` = VALUES(`drift_minutes`), `updated_at` = VALUES(`updated_at`)",
+                    MysqlConn)
+                    cmd.Parameters.Add("@store", MySqlDbType.VarChar).Value = store
+                    cmd.Parameters.Add("@ctrlTime", MySqlDbType.DateTime).Value = alarmTime
+                    cmd.Parameters.Add("@emailTime", MySqlDbType.DateTime).Value = referenceTime
+                    cmd.Parameters.Add("@drift", MySqlDbType.Double).Value = driftMinutes
+                    cmd.Parameters.Add("@updated", MySqlDbType.DateTime).Value = DateTime.Now
+                    cmd.ExecuteNonQuery()
+                End Using
+            End If
+        Catch ex As Exception
+            WriteToEventLog(ex.Message)
+        End Try
+
+        If Math.Abs(driftMinutes) >= clockDriftThresholdMinutes Then
+            Dim direction As String = If(driftMinutes > 0, "ahead", "behind")
+            WriteToEventLog(String.Format(
+                CultureInfo.InvariantCulture,
+                "Clock drift detected for {0}: controller time {1:yyyy-MM-dd HH:mm:ss} is {2:F1} min {3} email time {4:yyyy-MM-dd HH:mm:ss}.",
+                store,
+                alarmTime,
+                Math.Abs(driftMinutes),
+                direction,
+                referenceTime
+            ))
+        End If
+    End Sub
+
     Private Sub parseMessage(ByVal pmessage As Message)
+        ' Split incoming alarm email into individual controller messages and parse each entry
         Dim subject As String = pmessage.Headers.Subject.ToString
         Dim msgText As String = Encoding.Default.GetString(pmessage.MessagePart.Body)
+        Dim referenceTime As DateTime = getReferenceEmailTime(pmessage)
         Dim seperator As String = "------------------------------------------------"
 
         Dim alarmMessages() As String = Split(msgText, seperator, , CompareMethod.Text)
@@ -164,17 +254,14 @@ Public Class Window
                 End Try
                 Try
                     If alarm_type.Contains("Offline") Then
-                        'Match Offline Type
                         Dim m As Match = Regex.Match(msg.Substring(end_pos, msg.Length - end_pos), "[\n][^\n]*", RegexOptions.None)
                         prev_endpos = end_pos
                         end_pos = m.Index + m.Length + prev_endpos
                         alarm_unit = m.Value
-                        'Match Address
                         Dim m2 As Match = Regex.Match(msg.Substring(end_pos, msg.Length - end_pos), "[\n][^\n]*", RegexOptions.None)
                         prev_endpos = end_pos
                         end_pos = m2.Index + m2.Length + prev_endpos
                         alarm_unit = alarm_unit & FormatAddress(m2.Value)
-                        ' Remove all CR and LF characters from the combined offline alarm unit string
                         alarm_unit = Regex.Replace(alarm_unit, "[\r\n]+", "").Trim()
                     Else
                         Dim m As Match = Regex.Match(msg.Substring(end_pos, msg.Length - end_pos), "[\n][^\n]*", RegexOptions.None)
@@ -199,7 +286,6 @@ Public Class Window
                         prev_endpos = end_pos
                         alarm_time_string = m.Groups(1).Value
                     End If
-
                 Catch ex As Exception
                     alarm_time_string = ""
                 End Try
@@ -217,7 +303,6 @@ Public Class Window
                         Dim m As Match = Regex.Match(msg.Substring(prev_endpos, msg.Length - prev_endpos), "at (([^F]*)F)", RegexOptions.None)
                         alarm_value = m.Groups(1).Value
                     End If
-
                 Catch ex As Exception
                     alarm_value = ""
                 End Try
@@ -230,26 +315,26 @@ Public Class Window
                 Catch ex As Exception
                     alarm_cleared = False
                 End Try
-                dbInsert(store, rack_name.Trim, alarm_type.Trim, alarm_unit.Trim, alarm_time_string.Trim, alarm_value.Trim, alarm_cleared)
-            Next
 
+                dbInsert(store, rack_name.Trim, alarm_type.Trim, alarm_unit.Trim, alarm_time_string.Trim, alarm_value.Trim, alarm_cleared, referenceTime)
+            Next
         End If
     End Sub
 
-    Function FormatAddress(ByVal m2 As String) As String 'Used for cleaning up address line in offline errors.
+    Function FormatAddress(ByVal m2 As String) As String
+        ' Normalize and strip the Addr: prefix and trailing periods from offline alarm addresses
         If String.IsNullOrWhiteSpace(m2) Then
             Return String.Empty
         End If
 
-        ' Strip the leading newline/carriage-return characters before matching the label
         Dim normalized As String = Regex.Replace(m2, "^[\r\n\s]+", "")
         Dim cleaned As String = Regex.Replace(normalized, "^Addr:\s*", "", RegexOptions.IgnoreCase)
 
-        ' Remove trailing periods from the address value
         Return cleaned.TrimEnd("."c)
     End Function
 
-    Private Sub dbInsert(ByVal store As String, ByVal rack_name As String, ByVal alarm_type As String, ByVal alarm_unit As String, ByVal alarm_time_string As String, ByVal alarm_value As String, ByVal alarm_cleared As Boolean)
+    Private Sub dbInsert(ByVal store As String, ByVal rack_name As String, ByVal alarm_type As String, ByVal alarm_unit As String, ByVal alarm_time_string As String, ByVal alarm_value As String, ByVal alarm_cleared As Boolean, ByVal referenceTime As DateTime)
+        ' Insert or clear active alarm records and evaluate controller clock drift
         If alarm_unit.Contains("'") Then
             alarm_unit = alarm_unit.Replace("'", "")
         End If
@@ -265,6 +350,7 @@ Public Class Window
             End Using
 
             If dt.Tables(0).Rows.Count = 0 Then
+                Dim parsedAlarmTime As DateTime = DateTime.Parse(alarm_time_string)
                 Using command As New MySqlCommand
                     command.Connection = MysqlConn
                     command.CommandText = "INSERT INTO alarms(store, rack_name, alarm_type, alarm_unit, alarm_time, alarm_value, alarm_cleared, alarm_ack) VALUES(@store, @rack, @type, @unit, @time, @value, @cleared, @cleared)"
@@ -278,7 +364,7 @@ Public Class Window
                     command.ExecuteNonQuery()
                 End Using
 
-                'Check if input is already in database, if not, add it
+                checkClockDrift(store, parsedAlarmTime, referenceTime)
                 storeInput(alarm_unit, store)
             ElseIf dt.Tables(0).Rows.Count = 1 Then
                 If alarm_cleared Then
@@ -295,14 +381,10 @@ Public Class Window
             WriteToEventLog(ex.Message)
             error_state = True
         End Try
-
-        'If Not error_state Then
-        '    deleteMessages()
-        'End If
-        'error_state = False
     End Sub
 
     Private Sub storeInput(ByVal inputName As String, ByVal storeName As String)
+        ' Ensure the alarm input is registered in alarm_inputs
         Try
             Dim dt As DataSet
             Using chkCmd As New MySqlCommand("SELECT alarm_input_id FROM alarm_inputs WHERE input_name = @input AND input_store = @store", MysqlConn)
@@ -328,6 +410,7 @@ Public Class Window
     End Sub
 
     Private Function getMessages()
+        ' Fetch all messages from the POP3 mailbox
         Try
             Dim p3client As Pop3Client = New Pop3Client
             Dim msgCount As Integer = 0
@@ -352,6 +435,7 @@ Public Class Window
     End Function
 
     Private Sub deleteMessages()
+        ' Delete all messages from the POP3 mailbox
         Try
             Dim p3client As Pop3Client = New Pop3Client
 
@@ -369,6 +453,7 @@ Public Class Window
     End Sub
 
     Private Sub deleteMessage(ByVal msgNumber As String)
+        ' Delete a single message from the POP3 mailbox by sequence number
         Try
             Dim p3client As Pop3Client = New Pop3Client
 
@@ -386,7 +471,7 @@ Public Class Window
     End Sub
 
     Private Function loadSQL(ByVal query As String)
-        'Load SQL query into dataset
+        ' Execute a SQL query and return the results in a DataSet
         Using command As New MySqlCommand(query, MysqlConn)
             Using adapter As New MySqlDataAdapter(command)
                 Dim dt As New DataSet
@@ -401,6 +486,7 @@ Public Class Window
     End Sub
 
     Private Sub timerAction()
+        ' Poll POP3 for new alarms, process them, and refresh UI lists
         If isProcessing Then Exit Sub
         isProcessing = True
 
@@ -443,6 +529,7 @@ Public Class Window
     End Sub
 
     Private Sub getCurrentAlarms()
+        ' Populate the active alarms ListView from MySQL
         If MysqlConn.State = ConnectionState.Open Then
             lstCurAlarms.Items.Clear()
 
@@ -470,15 +557,18 @@ Public Class Window
         End If
     End Sub
 
-    ' Queries the last test alarm records from the database and populates the test alarms list view
     Private Sub getLastTestAlarms()
+        ' Populate the last test alarm ListView with clock drift and highlight stale or drifted stores
         If MysqlConn.State = ConnectionState.Open Then
             lstTestAlarms.Items.Clear()
 
-            Dim dt As DataSet = loadSQL("SELECT `store`, `last_alarm_time` FROM `alarm_last_test`")
+            Dim query As String = "SELECT t.`store`, t.`last_alarm_time`, d.`drift_minutes` " &
+                                "FROM `alarm_last_test` t " &
+                                "LEFT JOIN `controller_clock_drift` d ON d.`store` = t.`store`"
+            Dim dt As DataSet = loadSQL(query)
 
             For z = 0 To dt.Tables(0).Rows.Count - 1
-                Dim itemcol(1) As String
+                Dim itemcol(2) As String
 
                 itemcol(0) = dt.Tables(0).Rows(z)("store").ToString()
 
@@ -495,9 +585,22 @@ Public Class Window
                     itemcol(1) = dt.Tables(0).Rows(z)("last_alarm_time").ToString()
                 End If
 
+                Dim driftValue As Double
+                Dim isDriftExceeded As Boolean = False
+                Dim rawDrift As Object = dt.Tables(0).Rows(z)("drift_minutes")
+
+                If rawDrift IsNot DBNull.Value AndAlso Double.TryParse(rawDrift.ToString(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, driftValue) Then
+                    itemcol(2) = driftValue.ToString("F1", System.Globalization.CultureInfo.InvariantCulture) & " min"
+                    If Math.Abs(driftValue) > clockDriftThresholdMinutes Then
+                        isDriftExceeded = True
+                    End If
+                Else
+                    itemcol(2) = "N/A"
+                End If
+
                 Dim lvi As New ListViewItem(itemcol)
 
-                If isOlderThan26Hours Then
+                If isOlderThan26Hours OrElse isDriftExceeded Then
                     lvi.ForeColor = Color.Red
                 End If
 
